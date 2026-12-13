@@ -1,11 +1,42 @@
-import argparse
 import ast
-import json
+import hashlib
+import os
+import sys
+import tempfile
+from urllib.request import urlopen
 from pathlib import Path
 
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+
+MODEL_URL = 'https://github.com/24570142158/Sky-yolo-models/releases/download/v1.0.0/sky.onnx'
+MODEL_SHA256 = '9277f27fc17fa0ca4284190e0e03027b1f73a5a72de0b5b971675ab0f2063a56'
+
+
+def model_path(model_name='sky.onnx'):
+    path = Path(__file__).resolve().with_name(model_name)
+    if path.is_file() or model_name != 'sky.onnx':
+        return path
+    print(f'正在下载模型 {MODEL_URL}', file=sys.stderr, flush=True)
+    try:
+        with urlopen(MODEL_URL, timeout=30) as response:
+            data = response.read(5_243_973 + 1)
+        if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
+            raise ValueError('模型 SHA-256 校验失败')
+        # Publish a complete file without overwriting a concurrent download or user model.
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            staged = Path(temp) / path.name
+            staged.write_bytes(data)
+            try:
+                os.link(staged, path)
+            except FileExistsError:
+                if not path.is_file():
+                    raise
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f'{exc}。请手动下载 {MODEL_URL} 并放到 {path}') from exc
+    return path
 
 
 def prepare(image, width, height):
@@ -51,7 +82,7 @@ class Detector:
     def __init__(self, threads=0, model_name='sky.onnx'):
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = threads
-        self.session = ort.InferenceSession(str(Path(__file__).with_name(model_name)), opts,
+        self.session = ort.InferenceSession(str(model_path(model_name)), opts,
                                             providers=['CPUExecutionProvider'])
         self.inp = self.session.get_inputs()[0]
         self.input_shape = tuple(self.inp.shape)
@@ -85,7 +116,7 @@ class OpenVINODetector(Detector):
     def __init__(self, threads=8, model_name='sky.onnx'):
         import openvino as ov
         core = ov.Core()
-        graph = core.read_model(str(Path(__file__).with_name(model_name)))
+        graph = core.read_model(str(model_path(model_name)))
         self.names = ast.literal_eval(graph.get_rt_info(['framework', 'names']).value)
         config = {'PERFORMANCE_HINT': 'LATENCY', 'NUM_STREAMS': '1', 'INFERENCE_PRECISION_HINT': 'f32'}
         if threads:
@@ -101,13 +132,19 @@ class OpenVINODetector(Detector):
 
 class DirectMLDetector(Detector):
     def __init__(self, model_name, device):
-        from dxgi import adapters
+        if __package__:
+            from .dxgi import adapters
+        else:
+            from dxgi import adapters
         available = adapters()
         if not available or 'DmlExecutionProvider' not in ort.get_available_providers():
             raise RuntimeError('未发现硬件适配器或 DirectML 执行提供程序')
-        # On hybrid laptops leave the NVIDIA CUDA adapter free for hloc by default.
-        index = (next((i for i, (_, vendor) in available.items() if vendor != 0x10de), min(available))
-                 if device == 'auto' else int(device))
+        if device == 'auto':
+            index = next((i for i, (_, vendor) in available.items() if vendor == 0x10de), None)
+            if index is None:
+                raise RuntimeError(f'未找到 NVIDIA 独显，可用适配器为 {available}')
+        else:
+            index = int(device)
         if index not in available:
             raise ValueError(f'无 GPU {index}，可用: {available}')
         self.device_name = f'DirectML {index}: {available[index][0]}'
@@ -115,47 +152,11 @@ class DirectMLDetector(Detector):
         opts.enable_mem_pattern = False
         opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         opts.intra_op_num_threads = 1
-        self.session = ort.InferenceSession(str(Path(__file__).with_name(model_name)), opts,
+        self.session = ort.InferenceSession(str(model_path(model_name)), opts,
                                             providers=[('DmlExecutionProvider', {'device_id': index})])
         if self.session.get_providers()[0] != 'DmlExecutionProvider':
-            raise RuntimeError('DirectML 初始化失败，取消辅助任务')
+            raise RuntimeError('DirectML 初始化失败，已停止推理')
         self.session.disable_fallback()
         self.inp = self.session.get_inputs()[0]
         self.input_shape = tuple(self.inp.shape)
         self.names = ast.literal_eval(self.session.get_modelmeta().custom_metadata_map['names'])
-
-
-def main():
-    ap = argparse.ArgumentParser(description='Run sky.onnx on CPU and save original-size detections.')
-    ap.add_argument('image', type=Path)
-    ap.add_argument('--output-dir', type=Path, default=Path('runs'))
-    ap.add_argument('--conf', type=float, default=0.25)
-    ap.add_argument('--iou', type=float, default=0.50)
-    args = ap.parse_args()
-    if not 0 <= args.conf <= 1 or not 0 <= args.iou <= 1:
-        ap.error('conf and iou must be between 0 and 1')
-    if not args.image.is_file():
-        ap.error(f'Image not found: {args.image}')
-    image = cv2.imdecode(np.fromfile(args.image, np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        ap.error(f'Cannot decode image: {args.image}')
-    detector = Detector()
-    detections = detector.predict(image, args.conf, args.iou)
-    for d in detections:
-        x1, y1, x2, y2 = map(round, d['xyxy'])
-        cv2.rectangle(image, (x1, y1), (x2, y2), (0, 220, 90), 2)
-        cv2.putText(image, f"{d['label']} {d['score']:.2f}", (x1, max(18, y1-4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 90), 2)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    jpg = args.output_dir / (args.image.stem + '_det.jpg')
-    report = args.output_dir / (args.image.stem + '_det.json')
-    ok, encoded = cv2.imencode('.jpg', image)
-    if not ok:
-        raise RuntimeError('Could not encode output image')
-    encoded.tofile(jpg)
-    report.write_text(json.dumps(detections, indent=2), encoding='utf-8')
-    print(f'{detector.session.get_providers()} | {len(detections)} detections | {jpg} | {report}')
-
-
-if __name__ == '__main__':
-    main()

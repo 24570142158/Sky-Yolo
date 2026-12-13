@@ -1,12 +1,12 @@
-"""1080p WGC game-window capture, CPU inference and a click-through Win32 overlay."""
+"""1080p WGC game-window capture, NVIDIA DirectML inference and a click-through Win32 overlay."""
 import argparse
 import ctypes
 import os
 import sys
 import threading
 import time
-from functools import partial
-from scheduler import FrameScheduler
+from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,7 +16,8 @@ import win32con as C
 import win32gui as gui
 from wgc_python import WindowCapture
 
-from detect import Detector, DirectMLDetector, OpenVINODetector
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from detect import DirectMLDetector
 
 SOURCE = (1920, 1080)
 SMALL = (1280, 720)
@@ -152,40 +153,26 @@ class Live:
         self.args = args
         # Single-writer snapshots: a new token invalidates pending results after capture eligibility changes.
         self.token = None
-        self.latest = (None, 0, [])
-        self.measured_fps = 0.0
-        self.rates = (0., 0.)
+        self.latest = (None, 0, [], 0.)
         self.error = None
         self.stop = threading.Event()
 
     def worker(self):
-        cap = sched = None
+        cap = None
         try:
-            cv2.setNumThreads(2)  # avoid a second 16-thread team competing with inference
-            model_name = 'sky.onnx' if self.args.original else 'sky-live.onnx'
-            detector = OpenVINODetector if self.args.backend == 'openvino' else Detector
-            model = detector(self.args.threads, model_name)
-            print(f'{self.args.backend} | {model_name} | {model.input_shape} | CPU | 目标 {self.args.fps} FPS', flush=True)
-            factory = partial(DirectMLDetector, model_name, self.args.gpu_device) if self.args.gpu_max_fps else None
-            sched = FrameScheduler(model, factory, self.args.fps, self.args.gpu_max_fps, self.args.conf)
+            cv2.setNumThreads(2)
+            model = DirectMLDetector('sky.onnx', 'auto')
+            print(f'{model.device_name} | sky.onnx {model.input_shape} | 目标 {self.args.fps} FPS', flush=True)
+            interval = 1 / self.args.fps
+            completed = deque(maxlen=self.args.fps + 1)
             last_token = None
-            last_warning = ''
             while not self.stop.is_set():
-                now = time.monotonic()
                 token = self.token
-                active = token is not None and state(self.hwnd)[1] is not None
-                epoch = token if active else None
-                if epoch is not last_token:
-                    sched.reset()
-                    self.latest = (None, 0, [])
-                    self.measured_fps = 0
-                    self.rates = (0., 0.)
-                    last_token = epoch
-                sched.poll(now)
-                if not active:
+                if token is None or state(self.hwnd)[1] is None:
                     if cap is not None:
                         cap.close()
                         cap = None
+                    self.latest = (None, 0, [], 0.)
                     self.stop.wait(.05)
                     continue
                 if cap is None:
@@ -193,30 +180,35 @@ class Live:
                         raise RuntimeError('目标标题变化或不唯一，请重新选择窗口')
                     cap = WindowCapture(self.title, self.cls, client_area_only=True, capture_cursor=False)
                     cap.resume()
+                    last_token = None
+                if token is not last_token:
+                    last_token = token
                     last_frame = -1
-                    last_good = now
-                result = sched.take(now)
-                if result is not None and token is self.token:
-                    boxes, self.rates = result
-                    self.measured_fps = sum(self.rates)
-                    self.latest = (token, now, boxes)
-                lane = sched.lane(now)
-                if lane and not (lane == 'GPU' and sched.loading is not None):
-                    number = cap.get_frame_count()
-                    if number != last_frame:
-                        try:
-                            small = read_latest(cap)
-                        except ValueError as exc:
-                            small = None
-                            sched.reset()
-                            self.latest = (None, 0, [])
-                            if str(exc) != last_warning:
-                                print(exc, flush=True)
-                            last_warning = str(exc)
-                        if small is not None and token is self.token and state(self.hwnd)[1] is not None:
-                            if sched.submit(lane, small, now):
-                                last_frame, last_good, last_warning = number, now, ''
-                if now-last_good > 1 and not last_warning:
+                    last_good = time.monotonic()
+                    last_warning = ''
+                    completed.clear()
+                started = time.monotonic()
+                number = cap.get_frame_count()
+                if number != last_frame:
+                    try:
+                        small = read_latest(cap)
+                    except ValueError as exc:
+                        self.latest = (None, 0, [], 0.)
+                        if str(exc) != last_warning:
+                            print(exc, flush=True)
+                        last_warning = str(exc)
+                        last_frame = number
+                        small = None
+                    if small is not None and token is self.token:
+                        boxes = model.predict(small, conf=self.args.conf)
+                        last_frame, last_good, last_warning = number, time.monotonic(), ''
+                        completed.append(last_good)
+                        fps = (len(completed) - 1) / (last_good - completed[0]) if len(completed) > 1 else 0.
+                        if token is self.token:
+                            self.latest = (token, last_good, boxes, fps)
+                        self.stop.wait(max(0, started + interval - last_good))
+                        continue
+                if started - last_good > 1 and not last_warning:
                     print('WGC 暂无可用的新帧', flush=True)
                     last_warning = 'no frame'
                 self.stop.wait(.002)
@@ -225,8 +217,6 @@ class Live:
         finally:
             if cap is not None:
                 cap.close()
-            if sched is not None:
-                sched.close()
 
     def run(self):
         overlay = Overlay()
@@ -251,10 +241,10 @@ class Live:
                 if status != previous:
                     print(status, flush=True)
                     previous = status
-                token, stamp, boxes = self.latest
+                token, stamp, boxes, fps = self.latest
                 now = time.monotonic()
                 fresh = token is not None and token is self.token and now-stamp < max(1, 2/self.args.fps)
-                hud = f'YOLO | 目标: {len(boxes)} | {self.measured_fps:.1f} FPS (CPU {self.rates[0]:.1f} + GPU {self.rates[1]:.1f})' if fresh else 'YOLO | 等待检测帧'
+                hud = f'YOLO | 目标: {len(boxes)} | GPU {fps:.1f} FPS' if fresh else 'YOLO | 等待检测帧'
                 overlay.update(self.hwnd, display_origin, boxes if fresh else [], hud)
                 if origin is not None and now >= next_report:
                     print(hud, flush=True)
@@ -275,20 +265,10 @@ def main():
     ap.add_argument('--list', action='store_true', help='list visible windows and exit')
     ap.add_argument('--title', help='exact game window title (otherwise choose by number)')
     ap.add_argument('--fps', type=int, default=10, help='target inference rate')
-    modes = ap.add_mutually_exclusive_group()
-    modes.add_argument('--original', dest='original', action='store_true', help='original 1280x1280 model (default)')
-    modes.add_argument('--fast', dest='original', action='store_false', help='explicitly opt into the smaller model')
-    ap.set_defaults(original=True)
-    ap.add_argument('--backend', choices=['openvino', 'ort'], default='openvino', help='CPU inference engine')
-    ap.add_argument('--threads', type=int, default=6, help='CPU inference threads; 0 lets the backend select')
-    ap.add_argument('--gpu-max-fps', type=float, default=6, help='maximum helper predictions/sec; 0 for CPU only')
-    ap.add_argument('--gpu-device', default='auto', help='DXGI adapter index; auto prefers non-NVIDIA to leave CUDA free for hloc')
     ap.add_argument('--conf', type=float, default=0.25)
     args = ap.parse_args()
-    if not (1 <= args.fps <= 120 and args.threads >= 0 and 0 <= args.gpu_max_fps <= 120 and 0 <= args.conf <= 1):
-        ap.error('invalid fps, threads or confidence')
-    if args.gpu_device != 'auto' and not args.gpu_device.isdecimal():
-        ap.error('invalid GPU device')
+    if not (1 <= args.fps <= 120 and 0 <= args.conf <= 1):
+        ap.error('fps must be 1–120 and confidence must be 0–1')
     items = windows()
     if args.list or not args.title:
         for i, (hwnd, title, _) in enumerate(items, 1):
