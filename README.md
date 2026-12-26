@@ -2,9 +2,14 @@
 
 Windows 下的《光·遇》目标检测模块。双击 `start.bat` 可在游戏窗口上显示检测框，也可以从 Python 调用 `yolo_runtime.py` 处理单帧图像。
 
-[下载 Windows 独立版](https://github.com/24570142158/Sky-Yolo/releases/latest/download/SkyYolo-Portable.zip) · [版本说明和校验文件](https://github.com/24570142158/Sky-Yolo/releases/latest)
+## 选择下载版本
 
-独立版包含桌面程序、两种采集 DLL、八类原版和 768 模型。仍需安装下方的 Conda 环境。GitHub 自动生成的源码压缩包不含桌面程序、TensorRT 采集 DLL 和模型。
+| 下载 | 适合的用途 |
+| --- | --- |
+| [SkyYolo-Module.zip](https://github.com/24570142158/Sky-Yolo/releases/latest/download/SkyYolo-Module.zip) | SkyFramework 或 Python 调用。解压到框架的 `modules/` 下，确认存在 `modules/yolo/yolo_runtime.py`。 |
+| [SkyYolo-Full.zip](https://github.com/24570142158/Sky-Yolo/releases/latest/download/SkyYolo-Full.zip) | 包含模块版全部功能，另有桌面程序、命令行入口、窗口采集和可选 TensorRT 后端。 |
+
+两种版本均包含 `yolo/` 根目录、相同的 Python 核心代码和两个八类模型。选择一个包即可。在解压后的 `yolo/` 目录按包内说明配置 Conda 环境。校验值见[发布说明](https://github.com/24570142158/Sky-Yolo/releases/latest)。GitHub 自动生成的源码压缩包不含桌面程序、TensorRT 采集 DLL 和模型。
 
 ## 独立运行
 
@@ -40,7 +45,7 @@ Windows 下的《光·遇》目标检测模块。双击 `start.bat` 可在游戏
 | `standalone/SkyYolo.exe` | 双击 `start.bat` 时先运行本地 WPF 构建脚本，成功后启动界面 | 安装 Visual Studio Build Tools 的 .NET 桌面开发工具及 .NET Framework 4.8 目标包，执行 `standalone\ui\build.cmd`。也可用 `start.bat --backend directml` 直接运行命令行 |
 | `standalone/trt/capture.dll` | 首次使用 TensorRT 时从 `capture.cpp` 编译 | 安装 MSVC x64 和 Windows SDK 10.0.26100 或更高版本，执行 `standalone\trt\build.cmd` |
 | `standalone/wgc_fast/wgc_python.dll` | DirectML 改用环境中的标准采集库，采集间隔由系统决定 | 执行 `python -m pip install wgc-python==2.1.2`，或从完整包恢复专用 DLL 以启用低延迟采集 |
-| `sky-1280x768-rgb.onnx` | 优先从配套的八类 `sky.onnx` 构建；无匹配文件时尝试从 Sky-Yolo 最新 Release 下载同名附件 | 在 `yolo-sky` 环境执行 `python model_assets.py 768` |
+| `sky-1280x768-rgb.onnx` | 优先从配套的八类 `sky.onnx` 构建。无匹配文件时下载 v2.0.0 模块包，只读取并校验 768 模型 | 在 `yolo-sky` 环境执行 `python model_assets.py 768` |
 | `sky.onnx` | 选择原版或 DirectML 回退时，从原有模型仓库下载六类版本 | 执行 `python model_assets.py original`，或离线复制已有文件 |
 
 构建 768 模型需要 `onnx`。已有环境缺少此依赖时，执行 `python -m pip install onnx==1.24.0`。模型构建和下载都会校验 SHA-256，校验成功后才写入目标位置。已有文件不会被替换。
@@ -103,7 +108,7 @@ standalone\trt\install-trt.cmd
 | --- | --- | --- |
 | [六类 sky.onnx](https://github.com/24570142158/Sky-yolo-models/releases/download/v1.0.0/sky.onnx) | `9277f27fc17f` | 原版推理、DirectML 回退 |
 | 八类 sky.onnx | `5eadb9137a03` | 原版推理、本地构建 768 模型 |
-| [八类 sky-1280x768-rgb.onnx](https://github.com/24570142158/Sky-Yolo/releases/latest/download/sky-1280x768-rgb.onnx) | `8d6fa6f6d5e5` | DirectML 和 TensorRT 实时推理 |
+| 八类 sky-1280x768-rgb.onnx | `8d6fa6f6d5e5` | DirectML 和 TensorRT 实时推理 |
 
 原版模型输入为 RGB Float32 `[1, 3, 1280, 1280]`，像素值归一化至 0–1。原版处理 1280 × 720 画面时上下各补 280 像素，填充值为 114。输出通道数为 4 加上类别数，以各模型的 names 元数据为准。
 

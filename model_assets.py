@@ -2,17 +2,19 @@
 import argparse
 from hashlib import sha256
 from http.client import HTTPException
+from io import BytesIO
 import os
 from pathlib import Path
 import sys
 import tempfile
 from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parent
 ORIGINAL = ROOT / 'sky.onnx'
 RGB_MODEL = ROOT / 'sky-1280x768-rgb.onnx'
 ORIGINAL_URL = 'https://github.com/24570142158/Sky-yolo-models/releases/download/v1.0.0/sky.onnx'
-RGB_URL = 'https://github.com/24570142158/Sky-Yolo/releases/latest/download/' + RGB_MODEL.name
+MODULE_URL = 'https://github.com/24570142158/Sky-Yolo/releases/download/v2.0.0/SkyYolo-Module.zip'
 LEGACY_SHA = '9277f27fc17fa0ca4284190e0e03027b1f73a5a72de0b5b971675ab0f2063a56'
 SOURCE_SHA = '5eadb9137a0330122f72cb34c6de7d72157f9dc484a02931b3cf5fb213cc51e8'
 RGB_SHA = '8d6fa6f6d5e5fbad661ad0947563013516c741a92670f266cd083946c8198416'
@@ -94,12 +96,26 @@ def _publish(path, data, expected):
     return path
 
 
+def _read_rgb_archive(response):
+    # Read just the pinned ONNX member. Never unpack code into the application.
+    limit = 16 * 1024 * 1024
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('模块压缩包超出大小限制')
+    with ZipFile(BytesIO(data)) as archive:
+        name = 'yolo/' + RGB_MODEL.name
+        if name not in archive.namelist():
+            raise ValueError(f'模块压缩包缺少 {name}')
+        with archive.open(name) as member:
+            return member.read(6_000_001)
+
+
 def model_path(model_name='sky.onnx'):
     path = ORIGINAL.with_name(model_name)
     if path.is_file() or path not in (ORIGINAL, RGB_MODEL):
         return path
     rgb = path == RGB_MODEL
-    url, digest = (RGB_URL, RGB_SHA) if rgb else (ORIGINAL_URL, LEGACY_SHA)
+    url, digest = (MODULE_URL, RGB_SHA) if rgb else (ORIGINAL_URL, LEGACY_SHA)
     try:
         if rgb and ORIGINAL.is_file():
             source = ORIGINAL.read_bytes()
@@ -107,10 +123,10 @@ def model_path(model_name='sky.onnx'):
                 print(f'正在从 {ORIGINAL.name} 构建 {path.name}', file=sys.stderr, flush=True)
                 return _publish(path, build_rgb(source), digest)
         print(f'正在下载模型 {url}', file=sys.stderr, flush=True)
-        with urlopen(url, timeout=15) as response:
-            data = response.read(6_000_001)
+        with urlopen(url, timeout=30) as response:
+            data = _read_rgb_archive(response) if rgb else response.read(6_000_001)
         return _publish(path, data, digest)
-    except (OSError, HTTPException, RuntimeError, ValueError) as exc:
+    except (OSError, HTTPException, RuntimeError, ValueError, BadZipFile) as exc:
         if path.is_file():
             return path
         hint = '也可放入配套的八类 sky.onnx 后运行 python model_assets.py 768。' if rgb else ''
