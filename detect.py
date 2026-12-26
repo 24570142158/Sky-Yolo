@@ -1,42 +1,13 @@
 import ast
-import hashlib
-import os
-import sys
-import tempfile
-from urllib.request import urlopen
-from pathlib import Path
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 
-
-MODEL_URL = 'https://github.com/24570142158/Sky-yolo-models/releases/download/v1.0.0/sky.onnx'
-MODEL_SHA256 = '9277f27fc17fa0ca4284190e0e03027b1f73a5a72de0b5b971675ab0f2063a56'
-
-
-def model_path(model_name='sky.onnx'):
-    path = Path(__file__).resolve().with_name(model_name)
-    if path.is_file() or model_name != 'sky.onnx':
-        return path
-    print(f'正在下载模型 {MODEL_URL}', file=sys.stderr, flush=True)
-    try:
-        with urlopen(MODEL_URL, timeout=30) as response:
-            data = response.read(5_243_973 + 1)
-        if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
-            raise ValueError('模型 SHA-256 校验失败')
-        # Publish a complete file without overwriting a concurrent download or user model.
-        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-            staged = Path(temp) / path.name
-            staged.write_bytes(data)
-            try:
-                os.link(staged, path)
-            except FileExistsError:
-                if not path.is_file():
-                    raise
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f'{exc}。请手动下载 {MODEL_URL} 并放到 {path}') from exc
-    return path
+if __package__:
+    from .model_assets import model_path
+else:
+    from model_assets import model_path
 
 
 def prepare(image, width, height):

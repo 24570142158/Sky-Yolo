@@ -2,3 +2,13 @@ __pycache__/
 *.py[cod]
 runs/
 *.onnx
+/test-gpt/
+/dist/
+/standalone/SkyYolo.exe
+/standalone/trt/capture.dll
+/standalone/ui/bin/
+*.pdb
+/standalone/ui/obj/
+/standalone/ui/.vs/
+/standalone/ui/*_wpftmp.csproj
+/standalone/ui/*.user
